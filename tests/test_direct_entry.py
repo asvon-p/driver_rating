@@ -1,5 +1,4 @@
 import unittest
-from unittest.mock import patch
 
 from local_runtime import environment
 
@@ -7,7 +6,7 @@ environment()
 from starlette.requests import Request
 from starlette.responses import Response
 
-from driver.web import COOKIE, access, app, browser_key, home
+from driver.web import COOKIE, app, browser_key, home
 
 
 def visit(host="127.0.0.1", cookie=None, port=8017):
@@ -32,13 +31,3 @@ class DirectEntryTests(unittest.TestCase):
         self.assertNotEqual(digest, token)
         self.assertNotIn("set-cookie", later.headers)
         self.assertIsNone(browser_key(visit(cookie="bad")))
-
-    def test_demo_behind_loopback_proxy_has_visitor_access(self):
-        with patch.dict("os.environ", {"DRIVER_PUBLIC_SESSION": "1", "DRIVER_LOCAL_PORT": "8017"}):
-            self.assertEqual(access(visit()), (True, None))
-            self.assertEqual(access(visit(port=49152)), (False, None))
-            self.assertEqual(access(visit("external.example", port=49152)), (False, None))
-            self.assertIn("Secure", home(visit()).headers["set-cookie"])
-        with patch.dict("os.environ", {"DRIVER_PUBLIC_SESSION": "0"}):
-            self.assertEqual(access(visit()), (True, None))
-            self.assertEqual(access(visit("external.example")), (False, None))

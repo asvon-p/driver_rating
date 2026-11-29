@@ -4,7 +4,7 @@ const root = $("#workspace"), api = "/api/image-comparisons", roles = ["A","B"];
 const names = ["일반 운전","오른손 문자 입력","오른손 통화","왼손 문자 입력","왼손 통화","라디오 조작","음료 마시기","뒤로 팔 뻗기","머리 손질·화장","동승자와 대화"];
 const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
 let generation = 0, draft = [], draftTitle = "", current = null, selected = 0, heatUrls = [], historyOffset = 0;
-let draftScope = "", draftDriver = "", batchId = "", driverFilter = "";
+let draftScope = "", draftDriver = "", batchId = "", driverFilter = "", listView = "showcase";
 function modelName(value) { return String(value ?? "").replace(/\bR10KF\b/gi, "ResNet"); }
 function notice(msg = "") { $("#message").textContent = msg; $("#message").hidden = !msg; }
 function badge(g) { return g ? `<span class="badge ${g==="안전 운전"?"safe":g==="일반 운전"?"mid":"risk"}">${html(g)}</span>` : ""; }
@@ -29,8 +29,9 @@ const json = async (path,config) => (await request(path,config)).json();
 window.addEventListener("hashchange",route);
 async function route(){
   const token=++generation; clearHeat(); current=null; notice();
-  const key=location.hash.slice(1)||"new";
-  document.querySelectorAll("nav a").forEach(a=>{if(a.hash==="#"+(key==="new"?"new":"history"))a.setAttribute("aria-current","page");else a.removeAttribute("aria-current");});
+  const key=location.hash.slice(1)||"showcase";
+  const activeNav = key === "history" ? "showcase" : (["new","showcase"].includes(key) ? key : listView);
+  document.querySelectorAll("nav a").forEach(a=>{if(a.hash==="#"+activeNav)a.setAttribute("aria-current","page");else a.removeAttribute("aria-current");});
   try{
     if(key==="new") return renderUpload(token);
     const append = /^append\/([a-f0-9-]{36})$/i.exec(key);
@@ -41,8 +42,8 @@ async function route(){
       return renderUpload(token,target);
     }
     root.textContent="결과를 불러오는 중…";
-    if(key==="history") return await history(token);
-    if(!/^case\/[a-f0-9-]{36}$/i.test(key)) { location.hash="new";return; }
+    if(key==="history" || key==="showcase") return await history(token);
+    if(!/^case\/[a-f0-9-]{36}$/i.test(key)) { location.hash="showcase";return; }
     const id=key.slice(5); selected=0;
     while(token===generation){
       const data=await json(`${api}/${id}`);
@@ -68,7 +69,7 @@ function renderUpload(token, target=null){
   <div class="panel upload"><label>운전자 이름 또는 별칭<input id="driverName" maxlength="80" placeholder="예: 운전자 김01" value="${html(target?.driver_name || draftDriver)}" ${target?.driver_name?"readonly":""}></label>
   ${target?"":`<label>묶음 제목<input id="title" maxlength="120" placeholder="예: 11월 운전 관찰" value="${html(draftTitle)}"></label>`}
   <label>JPG · PNG 사진 선택<input id="files" type="file" multiple accept="image/jpeg,image/png"></label><small>한 번에 최대 24장 · 사진당 10 MiB, 전체 전송 48 MiB · 오래된 사진부터 정렬하세요.</small>
-  ${target?.pinned?"<p>발표용으로 고정한 묶음에 추가하는 사진은 시연 주소에서 볼 수 있습니다.</p>":""}
+  <p class="muted">등록한 사진과 분석 결과는 모든 방문자가 확인하고 함께 관리할 수 있습니다.</p>
   <div id="ordered"></div><p id="modelNote" class="muted" hidden></p><div class="top"><span id="health" class="muted">모델 상태 확인 중…</span><button class="primary" id="submit" disabled>${target?"사진 추가하고 EMA 갱신":"분석 실행"}</button></div></div>`;
   if($("#title"))$("#title").oninput=e=>draftTitle=e.target.value;
   $("#driverName").oninput=e=>{draftDriver=e.target.value; batchId=crypto.randomUUID();};
@@ -113,7 +114,7 @@ function renderUpload(token, target=null){
     if(target && ready && roles.some(r=>target.models[r].version && !s.model[r].version)){
       ready=false; $("#modelNote").hidden=false;$("#modelNote").textContent="기존 두 모델이 준비되면 추가할 수 있습니다.";
     }else if(target && ready && roles.some(r=>target.models[r].version!==s.model[r].version)){
-      $("#modelNote").hidden=false;$("#modelNote").textContent="모델이 바뀌었습니다. 기존 사진과 추가 사진을 현재 모델로 계산해 별도 비공개 묶음에 저장합니다.";
+      $("#modelNote").hidden=false;$("#modelNote").textContent="모델이 바뀌었습니다. 기존 사진과 추가 사진을 현재 모델로 계산해 별도 공유 묶음에 저장합니다.";
     }
     $("#health").textContent=s.model?roles.map(r=>`${r} · ${modelName(s.model[r].name)}${s.model[r].error?" (준비 중)":""}`).join("  /  "):(s.message||"모델 준비 중");sync();
     if(ready)return;}catch(e){if(token===generation)notice(e.message);}await wait(2200);}})();
@@ -123,29 +124,48 @@ function stateLabel(s){return ({completed:"완료",queued:"대기",running:"분�
 async function deleteBundle(d){
   const driver=d.driver_name?d.driver_name+" · ":"";
   const title=`‘${driver}${d.title}’`;
-  const question=d.can_dismiss
-    ? `${title} 시연 예시를 이 브라우저의 목록에서 삭제할까요?`
-    : `${title} 묶음을 영구 삭제할까요? 사진 ${d.photo_count}장과 점수, Grad-CAM이 함께 삭제됩니다.${d.pinned?" 모든 방문자의 목록에서 사라집니다.":""}`;
+  const question = `${title} 묶음을 영구 삭제할까요? 사진 ${d.photo_count}장과 점수, Grad-CAM이 함께 삭제되며 모든 방문자의 목록에서 사라집니다.`;
   if(!confirm(question))return;
   try{
-    await json(`${api}/${d.id}${d.can_dismiss?"/listing":""}`,{method:"DELETE"});
+    await json(`${api}/${d.id}`,{method:"DELETE"});
     historyOffset=0;
-    if(location.hash==="#history")await route();else location.hash="history";
+    if(["#history","#showcase",""].includes(location.hash))await route();else location.hash=listView;
   }catch(e){notice(e.message);}
 }
 async function history(token){
+  listView="showcase";
   const query=new URLSearchParams({offset:String(historyOffset),driver:driverFilter});
-  const rows=await json(`${api}?${query}`);if(token!==generation)return;
-  root.innerHTML=`<div class="top"><div><h1>저장된 결과</h1><p class="muted">같은 운전자의 묶음에 사진을 추가하면 EMA가 이어집니다.</p></div><a class="button primary" href="#new">새 묶음 분석</a></div>
+  let rows=await json(`${api}?${query}`);if(token!==generation)return;
+  root.innerHTML=`<div class="top"><div><h1>공통 결과</h1><p class="muted">공동 테스트 공간입니다. 모든 방문자가 사진 추가·재판정·삭제를 함께 사용할 수 있습니다.</p></div><a class="button primary" href="#new">새 묶음 분석</a></div>
   <section class="panel"><form id="findDriver" class="row"><label>운전자 찾기<input id="driverQuery" type="search" maxlength="80" value="${html(driverFilter)}" placeholder="이름 또는 별칭"></label><button>검색</button>${driverFilter?'<button type="button" id="resetDriver">전체 보기</button>':""}</form>
-  ${rows.map(d=>`<div class="history-row"><a class="history" href="#case/${d.id}"><img alt="" loading="lazy" src="${imgPath(d,{id:d.cover})}?thumb=true"><div><strong>${d.pinned?"★ ":""}${html(d.title)}</strong><br><small>${html(d.driver_name||"운전자 미지정")} · ${d.photo_count}장 · ${stateLabel(d.state)}</small></div><span class="end">${d.summary&&d.state==="completed"?roles.map(r=>`${r} ${badge(d.summary.models[r].grade)||"보류"}`).join("　"):""}</span></a>
-  ${d.can_manage || d.can_dismiss?`<div class="row">${d.can_manage && d.state==="completed"?`<a class="button" href="#append/${d.id}">사진 추가</a>`:""}<button class="danger" data-delete="${d.id}">${d.can_dismiss?"내 목록에서 삭제":"삭제"}</button></div>`:""}</div>`).join("")||"<p>조건에 맞는 사진 묶음이 없습니다.</p>"}
-  <div class="actions"><button id="prev" ${historyOffset===0?"disabled":""}>이전</button><button id="next" ${rows.length<25?"disabled":""}>다음</button></div></section>`;
+  <div id="historyRows"></div>
+  <div class="actions"><button id="prev">이전</button><button id="next">다음</button></div>
+  <small id="historySync" class="muted">새 분석 결과를 자동으로 갱신합니다.</small></section>`;
+  function renderRows(){
+    $("#historyRows").innerHTML=rows.map(d=>`<div class="history-row"><a class="history" href="#case/${d.id}"><img alt="" loading="lazy" src="${imgPath(d,{id:d.cover})}?thumb=true"><div><strong>${d.showcase?"★ ":""}${html(d.title)}</strong><br><small>${html(d.driver_name||"운전자 미지정")} · ${d.photo_count}장 · ${stateLabel(d.state)}</small></div><span class="end">${d.summary&&d.state==="completed"?roles.map(r=>`${r} ${badge(d.summary.models[r].grade)||"보류"}`).join("　"):""}</span></a>
+    ${d.can_manage?`<div class="row">${d.state==="completed"?`<a class="button" href="#append/${d.id}">사진 추가</a>`:""}<button class="danger" data-delete="${d.id}">삭제</button></div>`:""}</div>`).join("")||"<p>조건에 맞는 사진 묶음이 없습니다.</p>";
+    root.querySelectorAll("[data-delete]").forEach(b=>b.onclick=()=>deleteBundle(rows.find(d=>d.id===b.dataset.delete)));
+    $("#prev").disabled=historyOffset===0;
+    $("#next").disabled=rows.length<25;
+  }
+  renderRows();
   $("#findDriver").onsubmit=e=>{e.preventDefault();driverFilter=$("#driverQuery").value.trim();historyOffset=0;route();};
   if($("#resetDriver"))$("#resetDriver").onclick=()=>{driverFilter="";historyOffset=0;route();};
-  root.querySelectorAll("[data-delete]").forEach(b=>b.onclick=()=>deleteBundle(rows.find(d=>d.id===b.dataset.delete)));
   $("#prev").onclick=()=>{historyOffset=Math.max(0,historyOffset-25);route();};$("#next").onclick=()=>{historyOffset+=25;route();};
+  while(token===generation){
+    await wait(5000);if(token!==generation)return;
+    if(document.hidden)continue;
+    try{
+      const updated=await json(`${api}?${query}`);if(token!==generation)return;
+      if(JSON.stringify(updated)!==JSON.stringify(rows)){rows=updated;renderRows();}
+      $("#historySync").textContent="새 분석 결과를 자동으로 갱신합니다.";
+    }catch(e){
+      if(token!==generation)return;
+      $("#historySync").textContent="목록을 갱신하지 못했습니다. 연결되면 다시 확인합니다.";
+    }
+  }
 }
+
 function observationChange(s) {
   if (s.valid < 2) return s.valid ? "유효 사진 2장부터 비교할 수 있습니다." : "비교할 유효 사진이 없습니다.";
   if (s.change === 0) return "0점 · 변화 없음";
@@ -257,11 +277,11 @@ function testLog(d) {
 
 function renderCase(photoIndex){
   const d=current,s=d.summary,policy=d.rules;clearHeat();
-  root.innerHTML=`<div class="top"><div><h1>${html(d.title)}</h1><p class="muted">${html(d.driver_name||"동일 운전자 가정")} · 관찰 순서 · ${d.photo_count}장</p></div><div class="row">${d.can_manage?`<a class="button primary" href="#append/${d.id}">사진 추가</a><button id="reanalyze">현재 모델로 전체 재분석</button>`:""}<a href="#history" class="button">목록으로</a></div></div>
+  root.innerHTML=`<div class="top"><div><h1>${html(d.title)}</h1><p class="muted">${html(d.driver_name||"동일 운전자 가정")} · 관찰 순서 · ${d.photo_count}장</p></div><div class="row">${d.can_manage?`<a class="button primary" href="#append/${d.id}">사진 추가</a><button id="reanalyze">현재 모델로 전체 재분석</button>`:""}<a href="#${listView}" class="button">목록으로</a></div></div>
   <div class="criteria"><strong>판정 기준 · 이 결과에 적용</strong><p>${criteria(policy)}</p></div>
   ${d.rules_changed ? `<div class="policy-update"><p><strong>변경된 판정 기준</strong></p><p>${criteria(d.current_rules)}</p>
     <ul>${ruleChanges(policy,d.current_rules).map(change=>`<li>${html(change)}</li>`).join("")}</ul>
-    ${d.can_manage ? '<button id="rescore">이 묶음 전체 재판정</button>' : "<p>이 묶음의 작성자 또는 호스트가 재판정할 수 있습니다."}</div>` : ""}
+    ${d.can_manage ? '<button id="rescore">이 묶음 전체 재판정</button>' : "<p>결과를 다시 열어 관리 기능을 확인하세요."}</div>` : ""}
   ${testLog(d)}
   <div class="stack"><div class="grid2">${roles.map(r=>summaryCard(d,r)).join("")}</div>
   <section class="panel"><div class="top"><h2>EMA 흐름</h2><span><b style="color:#167c6b">● 모델 A</b>　<b style="color:#a15c19">◆ 모델 B</b></span></div>
@@ -271,9 +291,9 @@ function renderCase(photoIndex){
   <div class="scroll"><table><thead><tr><th>순번</th><th>A 사진 / EMA</th><th>A 비중</th><th>B 사진 / EMA</th><th>B 비중</th></tr></thead><tbody>${d.photos.map((p,i)=>`<tr><td>${i+1}</td>${roles.map(r=>`<td>${p.results[r].score??"—"} / ${points(s.models[r].trace[i],policy)}</td><td>${s.models[r].weights[i]==null?"—":fmt(100*s.models[r].weights[i])+"%"}</td>`).join("")}</tr>`).join("")}</tbody></table></div></details></section>
   <section class="panel"><h2>사진별 판단</h2><div class="thumbs">${d.photos.map((p,i)=>`<button data-select="${i}" aria-label="${i+1}번 사진 선택"><img alt="" loading="lazy" src="${imgPath(d,p)}?thumb=true">${i+1}번</button>`).join("")}</div><div id="photoDetail"></div></section>
   <section id="evidence" class="panel" aria-labelledby="evidenceTitle"></section>
-  <div class="actions"><button id="pin" ${d.can_manage?"":"hidden"}>${d.pinned?"발표용 고정 해제":"발표용 고정"}</button><button id="prep">선택 사진의 양쪽 Grad-CAM 저장</button><button id="delete" ${d.can_manage || d.can_dismiss?"":"hidden"}>${d.can_dismiss?"내 목록에서 삭제":"묶음 삭제"}</button></div></div>`;
+  <div class="actions"><button id="pin" ${d.can_manage?"":"hidden"}>${d.showcase?"상단 고정 해제":"상단에 고정"}</button><button id="prep">선택 사진의 양쪽 Grad-CAM 저장</button><button id="delete" ${d.can_manage?"":"hidden"}>묶음 삭제</button></div></div>`;
   $(".thumbs").onclick=e=>{const t=e.target.closest("[data-select]");if(t)selectPhoto(Number(t.dataset.select));};
-  $("#pin").onclick=async e=>{try{const v=await json(`${api}/${d.id}/pin?pinned=${!d.pinned}`,{method:"PUT"});d.pinned=v.pinned;e.target.textContent=d.pinned?"발표용 고정 해제":"발표용 고정";notice(d.pinned?"발표용으로 고정했습니다. 시연 주소에서 이 묶음을 볼 수 있습니다.":"고정을 해제했습니다.");}catch(ex){notice(ex.message);}};
+  $("#pin").onclick=async e=>{try{const v=await json(`${api}/${d.id}/pin?pinned=${!d.showcase}`,{method:"PUT"});d.pinned=v.pinned;d.showcase=v.showcase;e.target.textContent=d.showcase?"상단 고정 해제":"상단에 고정";notice(d.showcase?"상단에 고정했습니다. 모든 방문자의 첫 화면에 표시됩니다.":"상단 고정을 해제했습니다. 결과는 계속 공유됩니다.");}catch(ex){notice(ex.message);}};
   const reanalyze = $("#reanalyze");
   if (reanalyze) reanalyze.onclick=()=>reanalyzeBundle(d,reanalyze);
   const rescore = $("#rescore");

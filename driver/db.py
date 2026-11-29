@@ -27,6 +27,7 @@ def initialize():
             ALTER TABLE image_comparisons ADD COLUMN IF NOT EXISTS browser_key text;
             ALTER TABLE image_comparisons ADD COLUMN IF NOT EXISTS driver_name text NOT NULL DEFAULT '';
             ALTER TABLE image_comparisons ADD COLUMN IF NOT EXISTS last_added timestamptz;
+            ALTER TABLE image_comparisons ADD COLUMN IF NOT EXISTS showcase boolean NOT NULL DEFAULT false;
             CREATE TABLE IF NOT EXISTS comparison_events (
                 id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
                 comparison_id uuid NOT NULL REFERENCES image_comparisons ON DELETE CASCADE,

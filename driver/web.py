@@ -25,17 +25,16 @@ MAX_BODY = 48 * 1024 * 1024
 CAM_METHOD = "layer4-ensemble-v1"
 BASE = "/api/image-comparisons"
 VISIBLE = "(pinned OR driver_name <> '' OR expires>now())"
-READABLE = VISIBLE + " AND (%s OR pinned OR browser_key=%s)"
-EDITABLE = VISIBLE + " AND (%s OR browser_key=%s)"
+READABLE = VISIBLE
+EDITABLE = VISIBLE  # Shared test workspace: every visitor can manage visible results.
 COOKIE = "driver_photos"
-LOOPBACK = {"localhost", "127.0.0.1", "::1"}
 
 app = FastAPI(title="Driver Rating")
 app.mount("/assets", StaticFiles(directory=ROOT / "web"), name="assets")
 
 
 def browser_key(request: Request, response: Response | None = None):
-    """Remember an uploader without a login. Only a digest is kept in PostgreSQL."""
+    """Keep anonymous upload provenance; this cookie does not grant or limit management."""
     token = request.cookies.get(COOKIE, "")
     valid = len(token) == 64 and all(c in "0123456789abcdef" for c in token)
     if not valid:
@@ -46,15 +45,6 @@ def browser_key(request: Request, response: Response | None = None):
                             secure=os.getenv("DRIVER_PUBLIC_SESSION") == "1" or request.url.scheme == "https")
     return hashlib.sha256(token.encode("ascii")).hexdigest()
 
-
-def access(request: Request):
-    # The receiving socket is assigned by the launcher; it is independent of forwarded headers.
-    server = request.scope.get("server")
-    host_socket = server and str(server[1]) == os.getenv("DRIVER_LOCAL_PORT")
-    local = bool((os.getenv("DRIVER_PUBLIC_SESSION") != "1" or host_socket)
-                 and request.url.hostname in LOOPBACK and request.client and request.client.host in LOOPBACK
-                 and not any(k in request.headers for k in ("forwarded", "x-forwarded-for", "x-forwarded-host")))
-    return local, browser_key(request)
 
 
 class RequestGuard:
@@ -199,7 +189,7 @@ def append_photos(ident: UUID, request: Request, files: list[UploadFile] = File(
     items, uploads = ordered_uploads(files, order)
     with connect() as db:
         case = db.execute(f"SELECT * FROM image_comparisons WHERE id=%s AND {EDITABLE} FOR UPDATE",
-                          (ident, *access(request))).fetchone()
+                          (ident,)).fetchone()
         if not case:
             raise HTTPException(404, "사진을 추가할 수 있는 묶음을 찾을 수 없습니다.")
         prior = db.execute("SELECT result_id FROM comparison_appends WHERE source_id=%s AND batch_id=%s",
@@ -238,35 +228,33 @@ def append_photos(ident: UUID, request: Request, files: list[UploadFile] = File(
     return {"id": target}
 
 
-def with_permissions(row, local, owner):
-    saved_owner = row.pop("browser_key")
-    row["can_manage"] = local or (owner is not None and owner == saved_owner)
-    row["can_dismiss"] = row["pinned"] and not row["can_manage"]
+def with_permissions(row):
+    row.pop("browser_key", None)
+    row["can_manage"] = True
+    row["can_dismiss"] = False  # Shared results cannot be hidden per browser.
     return row
 
 
 @app.get(BASE)
-def history(request: Request, offset: int = Query(default=0, ge=0), driver: str = Query("", max_length=80)):
-    local, owner = access(request)
+def history(request: Request, offset: int = Query(default=0, ge=0), driver: str = Query("", max_length=80),
+            shared: bool = False):
+    # Keep the old shared query parameter compatible; both routes now show the same collection.
     with connect() as db:
         rows = db.execute(f"""SELECT id,title,driver_name,created,COALESCE(last_added,created) AS updated,
-            pinned,browser_key,state,photo_count,summary,
+            pinned,showcase,browser_key,state,photo_count,summary,
             (SELECT id FROM comparison_photos WHERE comparison_id=c.id ORDER BY position LIMIT 1) AS cover
             FROM image_comparisons c WHERE {READABLE} AND strpos(lower(driver_name),lower(%s))>0
-            AND (%s OR NOT EXISTS (SELECT 1 FROM comparison_dismissals d
-                                   WHERE d.comparison_id=c.id AND d.browser_key=%s))
-            ORDER BY pinned DESC,updated DESC,id LIMIT 25 OFFSET %s""",
-            (local, owner, driver.strip(), local, owner, offset)).fetchall()
-    return [with_permissions(row, local, owner) for row in rows]
+            ORDER BY showcase DESC,pinned DESC,updated DESC,id LIMIT 25 OFFSET %s""",
+            (driver.strip(), offset)).fetchall()
+    return [with_permissions(row) for row in rows]
 
 
 def require_case(db, ident, request):
-    local, owner = access(request)
     row = db.execute(f"SELECT * FROM image_comparisons WHERE id=%s AND {READABLE} FOR SHARE",
-                     (ident, local, owner)).fetchone()
+                     (ident,)).fetchone()
     if not row:
         raise HTTPException(404, "묶음을 찾을 수 없습니다.")
-    return with_permissions(row, local, owner)
+    return with_permissions(row)
 
 
 def score_rules_changed(saved):
@@ -296,7 +284,7 @@ def detail(ident: UUID, request: Request):
 def reanalyze(ident: UUID, request: Request, request_id: UUID, photo_count: Annotated[int, Query(ge=1)]):
     with connect() as db:
         case = db.execute(f"SELECT * FROM image_comparisons WHERE id=%s AND {EDITABLE} FOR UPDATE",
-                          (ident, *access(request))).fetchone()
+                          (ident,)).fetchone()
         if not case:
             raise HTTPException(404, "재분석할 수 있는 묶음을 찾을 수 없습니다.")
         prior = db.execute("SELECT 1 FROM comparison_reanalyses WHERE comparison_id=%s AND request_id=%s",
@@ -333,7 +321,7 @@ def reanalyze(ident: UUID, request: Request, request_id: UUID, photo_count: Anno
 def rescore(ident: UUID, request: Request, photo_count: Annotated[int, Query(ge=1)]):
     with connect() as db:
         case = db.execute(f"""SELECT rules,state,photo_count FROM image_comparisons
-                              WHERE id=%s AND {EDITABLE} FOR UPDATE""", (ident, *access(request))).fetchone()
+                              WHERE id=%s AND {EDITABLE} FOR UPDATE""", (ident,)).fetchone()
         if not case:
             raise HTTPException(404, "재판정할 수 있는 묶음을 찾을 수 없습니다.")
         if case["state"] != "completed" or case["photo_count"] != photo_count:
@@ -364,9 +352,9 @@ def rescore(ident: UUID, request: Request, photo_count: Annotated[int, Query(ge=
 @app.put(BASE + "/{ident}/pin")
 def pin(ident: UUID, pinned: bool, request: Request):
     with connect() as db:
-        row = db.execute(f"""UPDATE image_comparisons SET pinned=%s,expires=CASE WHEN pinned AND NOT %s
-            THEN now()+interval '7 days' ELSE expires END WHERE id=%s AND {EDITABLE} RETURNING pinned""",
-            (pinned, pinned, ident, *access(request))).fetchone()
+        row = db.execute(f"""UPDATE image_comparisons SET pinned=%s,showcase=%s,expires=CASE WHEN pinned AND NOT %s
+            THEN now()+interval '7 days' ELSE expires END WHERE id=%s AND {EDITABLE} RETURNING pinned,showcase""",
+            (pinned, pinned, pinned, ident)).fetchone()
         if not row:
             raise HTTPException(404, "묶음을 찾을 수 없습니다.")
         return row
@@ -374,20 +362,15 @@ def pin(ident: UUID, pinned: bool, request: Request):
 
 @app.delete(BASE + "/{ident}/listing")
 def dismiss_example(ident: UUID, request: Request, response: Response):
-    with connect() as db:
-        case = require_case(db, ident, request)
-        if not case["can_dismiss"]:
-            raise HTTPException(404, "목록에서 삭제할 시연 예시를 찾을 수 없습니다.")
-        db.execute("""INSERT INTO comparison_dismissals(browser_key,comparison_id) VALUES (%s,%s)
-                      ON CONFLICT DO NOTHING""", (browser_key(request, response), ident))
-    return {"dismissed": True}
+    # Old cached clients must not make the common list differ between visitors.
+    raise HTTPException(409, "결과는 모든 방문자에게 공유됩니다. 개인별 목록 숨김은 사용하지 않습니다.")
 
 
 @app.delete(BASE + "/{ident}")
 def delete_case(ident: UUID, request: Request):
     with connect() as db:
         deleted = db.execute(f"DELETE FROM image_comparisons WHERE id=%s AND {EDITABLE} RETURNING id",
-                             (ident, *access(request))).fetchone()
+                             (ident,)).fetchone()
         if not deleted:
             raise HTTPException(404, "관리할 수 있는 묶음을 찾을 수 없습니다.")
     return {"deleted": True}
@@ -398,7 +381,7 @@ def photo_image(ident: UUID, photo: UUID, request: Request, thumb: bool = False)
     col = "thumbnail" if thumb else "pixels"
     with connect() as db:
         row = db.execute(f"""SELECT {col} AS data FROM comparison_photos p JOIN image_comparisons c
-            ON c.id=p.comparison_id WHERE c.id=%s AND p.id=%s AND {READABLE}""", (ident, photo, *access(request))).fetchone()
+            ON c.id=p.comparison_id WHERE c.id=%s AND p.id=%s AND {READABLE}""", (ident, photo)).fetchone()
         if not row:
             raise HTTPException(404, "사진을 찾을 수 없습니다.")
         return Response(row["data"], media_type="image/jpeg" if thumb else "image/png")
@@ -409,7 +392,7 @@ def photo_input(ident: UUID, photo: UUID, role: Literal["A", "B"], view: Literal
     with connect() as db:
         row = db.execute(f"""SELECT p.pixels,p.results,c.models FROM comparison_photos p
             JOIN image_comparisons c ON c.id=p.comparison_id
-            WHERE c.id=%s AND p.id=%s AND {READABLE}""", (ident, photo, *access(request))).fetchone()
+            WHERE c.id=%s AND p.id=%s AND {READABLE}""", (ident, photo)).fetchone()
     if not row:
         raise HTTPException(404, "사진을 찾을 수 없습니다.")
     spec = saved_input_spec(row["models"][role])
@@ -430,7 +413,7 @@ def cam(ident: UUID, photo: UUID, role: Literal["A", "B"], request: Request):
         if case["state"] != "completed":
             raise HTTPException(409, "사진 묶음의 분석이 완료되면 Grad-CAM을 확인할 수 있습니다.")
         row = db.execute(f"""SELECT p.results,c.rules,c.models FROM comparison_photos p JOIN image_comparisons c
-            ON c.id=p.comparison_id WHERE c.id=%s AND p.id=%s AND {READABLE}""", (ident, photo, *access(request))).fetchone()
+            ON c.id=p.comparison_id WHERE c.id=%s AND p.id=%s AND {READABLE}""", (ident, photo)).fetchone()
         if not row or "label" not in ((row["results"] or {}).get(role) or {}):
             raise HTTPException(409, "설명할 사진별 예측이 없습니다.")
         method = row["rules"]["cam_method"]

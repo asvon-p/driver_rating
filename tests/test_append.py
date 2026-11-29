@@ -110,14 +110,12 @@ class AppendTests(unittest.TestCase):
         web.pin(selected, True, self.request)
         visitor = Request({**self.request.scope, "headers": [(b"host", b"demo.example")]})
         self.assertTrue(web.detail(selected, visitor)["rules_changed"])
-        with self.assertRaises(HTTPException) as denied:
-            web.rescore(selected, visitor, 3)
-        self.assertEqual(denied.exception.status_code, 404)
+        self.assertTrue(web.detail(selected, visitor)["can_manage"])
         with self.assertRaises(HTTPException) as stale_count:
             web.rescore(selected, self.request, 2)
         self.assertEqual(stale_count.exception.status_code, 409)
         untouched = web.detail(other, self.request)
-        self.assertEqual(web.rescore(selected, self.request, 3), {"changed": True})
+        self.assertEqual(web.rescore(selected, visitor, 3), {"changed": True})
         updated = web.detail(selected, self.request)
         self.assertFalse(updated["rules_changed"])
         event = updated["events"][0]
@@ -177,8 +175,8 @@ class AppendTests(unittest.TestCase):
         self.assertEqual([e["kind"] for e in events], ["completed", "photos_added", "completed", "submitted"])
         self.assertEqual((events[1]["details"]["added_count"], events[1]["details"]["photo_count"]), (1, 2))
         visitor = Request({**self.request.scope, "headers": [(b"host", b"demo.example")]})
-        with self.assertRaises(HTTPException):
-            web.detail(ident, visitor)
+        self.assertEqual(web.detail(ident, visitor)["events"], events)
+        self.assertTrue(web.detail(ident, visitor)["can_manage"])
         web.delete_case(ident, self.request)
         self.assertEqual(self.conn.execute("SELECT count(*) AS n FROM comparison_events").fetchone()["n"], 0)
 
@@ -239,32 +237,30 @@ class AppendTests(unittest.TestCase):
         web.reanalyze(ident, self.request, uuid4(), 2)
         self.assertEqual(web.detail(ident, self.request)["state"], "queued")
 
-    def test_reanalysis_access_readiness_photo_count_and_active_cam_guards(self):
+    def test_shared_reanalysis_readiness_photo_count_and_active_cam_guards(self):
         ident = self.new_case(1)
         web.pin(ident, True, self.request)
         before = web.detail(ident, self.request)
         visitor = Request({**self.request.scope, "headers": [(b"host", b"demo.example")]})
-        with self.assertRaises(HTTPException) as denied:
-            web.reanalyze(ident, visitor, uuid4(), 1)
-        self.assertEqual(denied.exception.status_code, 404)
+        self.assertTrue(web.detail(ident, visitor)["can_manage"])
         with self.assertRaises(HTTPException) as stale:
-            web.reanalyze(ident, self.request, uuid4(), 2)
+            web.reanalyze(ident, visitor, uuid4(), 2)
         self.assertEqual(stale.exception.status_code, 409)
         with patch.object(web, "ready_models", return_value={"A":{"version":"A1"},"B":{"error":"loading"}}):
             with self.assertRaises(HTTPException) as starting:
-                web.reanalyze(ident, self.request, uuid4(), 1)
+                web.reanalyze(ident, visitor, uuid4(), 1)
         self.assertEqual(starting.exception.status_code, 503)
         self.assertEqual(web.detail(ident, self.request), before)
         photo = before["photos"][0]["id"]
         self.conn.execute("INSERT INTO comparison_heatmaps(photo_id,role,method) VALUES (%s,'A',%s)",
                           (photo, web.CAM_METHOD))
         with self.assertRaises(HTTPException) as active_cam:
-            web.reanalyze(ident, self.request, uuid4(), 1)
+            web.reanalyze(ident, visitor, uuid4(), 1)
         self.assertEqual(active_cam.exception.status_code, 409)
         self.assertEqual(web.detail(ident, self.request), before)
         self.conn.execute("UPDATE comparison_heatmaps SET state='failed' WHERE photo_id=%s", (photo,))
         self.conn.execute("UPDATE image_comparisons SET state='failed' WHERE id=%s", (ident,))
-        web.reanalyze(ident, self.request, uuid4(), 1)
+        web.reanalyze(ident, visitor, uuid4(), 1)
         self.assertEqual(web.detail(ident, self.request)["state"], "queued")
         with self.assertRaises(HTTPException) as premature_cam:
             web.cam(ident, photo, "A", self.request)
@@ -290,9 +286,12 @@ class AppendTests(unittest.TestCase):
             web.photo_input(ident, photo, "B", "zoom", self.request)
         self.assertEqual(no_zoom.exception.status_code, 404)
         visitor = Request({**self.request.scope, "headers": [(b"host", b"demo.example")]})
-        with self.assertRaises(HTTPException) as denied:
-            web.photo_input(ident, photo, "A", "full", visitor)
-        self.assertEqual(denied.exception.status_code, 404)
+        response = web.photo_input(ident, photo, "A", "full", visitor)
+        self.assertEqual(response.body, web.photo_input(ident, photo, "A", "full", self.request).body)
+        other_case = self.new_case(1)
+        with self.assertRaises(HTTPException) as mismatched:
+            web.photo_input(other_case, photo, "A", "full", visitor)
+        self.assertEqual(mismatched.exception.status_code, 404)
 
     def test_removed_quality_filter_retries_dark_photo_and_preserves_manual_exclusion(self):
         from unittest.mock import Mock
@@ -381,7 +380,7 @@ class AppendTests(unittest.TestCase):
         record = web.detail(ident, self.request)
         self.assertEqual((record["driver_name"], record["state"], len(record["photos"])), ("", "completed", 1))
 
-    def test_old_model_continues_in_private_copy(self):
+    def test_old_model_continues_in_shared_copy(self):
         original = self.new_case(1, driver="")
         web.pin(original, True, self.request)
         before = web.detail(original, self.request)
@@ -402,31 +401,94 @@ class AppendTests(unittest.TestCase):
         web.delete_case(target, self.request)
         self.assertEqual(self.conn.execute("SELECT count(*) AS n FROM comparison_appends").fetchone()["n"], 0)
 
-    def test_public_example_removal_is_per_browser_and_permanent_delete_is_restricted(self):
-        token = b"b"*64
+    def test_all_visitors_share_results_and_management(self):
         visitor = Request({**self.request.scope, "headers": [
-            (b"host", b"demo.example"), (b"cookie", b"driver_photos=" + token)]})
-        other = Request({**self.request.scope, "headers": [(b"host", b"demo.example")]})
-        local_scope = {**self.request.scope, "headers": [(b"host", b"localhost")]}
-        host = Request(local_scope)
-        sample = self.new_case(1)
+            (b"host", b"demo.example"), (b"cookie", b"driver_photos=" + b"b"*64)]})
+        anonymous = Request({**self.request.scope, "headers": [(b"host", b"demo.example")]})
+        host = Request({**self.request.scope, "headers": [(b"host", b"localhost")]})
+        featured = self.new_case(1)
+        web.pin(featured, True, self.request)
+        files, order = self.uploads(1)
+        newer = web.create(visitor, Response(), files, order, "다른 방문자의 분석", "")["id"]
+        self.conn.execute("INSERT INTO comparison_dismissals(browser_key,comparison_id) VALUES (%s,%s)",
+                          (web.browser_key(visitor), featured))
+        expected = [featured, newer]
+        for request in (self.request, visitor, anonymous, host):
+            for shared in (False, True):
+                rows = web.history(request, offset=0, driver="", shared=shared)
+                self.assertEqual([r["id"] for r in rows], expected)
+                self.assertTrue(rows[0]["showcase"])
+                self.assertTrue(all(r["can_manage"] and not r["can_dismiss"] and "browser_key" not in r for r in rows))
+            for ident in expected:
+                self.assertEqual(web.detail(ident, request)["id"], ident)
+        self.assertTrue(web.detail(newer, visitor)["can_manage"])
+        self.assertTrue(web.detail(newer, self.request)["can_manage"])
+        self.assertTrue(web.detail(featured, visitor)["can_manage"])
+        self.assertEqual(web.pin(featured, False, visitor), {"pinned": False, "showcase": False})
+        self.assertEqual(web.pin(featured, True, anonymous), {"pinned": True, "showcase": True})
+        with self.assertRaises(HTTPException) as no_private_hiding:
+            web.dismiss_example(featured, visitor, Response())
+        self.assertEqual(no_private_hiding.exception.status_code, 409)
+        self.assertEqual([r["id"] for r in web.history(visitor, offset=0, driver="")], expected)
+        self.assertEqual([r["id"] for r in web.history(anonymous, offset=0, driver="운전자")], [featured])
+        self.assertEqual([r["id"] for r in web.history(anonymous, offset=1, driver="")], [newer])
+        # Unpinning changes ordering and retention, never the audience.
+        web.pin(featured, False, self.request)
+        self.assertIn(featured, [r["id"] for r in web.history(anonymous, offset=0, driver="")])
+        self.assertEqual(web.delete_case(featured, anonymous), {"deleted": True})
+        self.assertEqual([r["id"] for r in web.history(anonymous, offset=0, driver="")], [newer])
+        # Existing unnamed-test retention still applies to everyone.
+        self.conn.execute("UPDATE image_comparisons SET expires=now()-interval '1 day' WHERE id=%s", (newer,))
+        self.assertEqual(web.history(anonymous, offset=0, driver=""), [])
         with self.assertRaises(HTTPException):
-            web.dismiss_example(sample, visitor, Response())
-        web.pin(sample, True, self.request)
-        for row in (web.history(visitor, offset=0, driver="")[0], web.detail(sample, visitor)):
-            self.assertTrue(row["can_dismiss"])
-            self.assertFalse(row["can_manage"])
-            self.assertNotIn("browser_key", row)
+            web.detail(newer, anonymous)
+
+    def test_anonymous_visitors_can_read_shared_photos_and_cached_explanations(self):
+        anonymous = Request({**self.request.scope, "headers": [(b"host", b"demo.example")]})
+        ident = self.new_case(1)
+        photo = web.detail(ident, self.request)["photos"][0]["id"]
+        predictions = {r: {"label": 0, "score": 100} for r in ("A", "B")}
+        self.conn.execute("UPDATE comparison_photos SET results=%s WHERE id=%s", (web.Jsonb(predictions), photo))
+        self.assertEqual(web.photo_image(ident, photo, anonymous).body, web.photo_image(ident, photo, self.request).body)
+        self.assertEqual(web.photo_image(ident, photo, anonymous, True).body, web.photo_image(ident, photo, self.request, True).body)
+        jpeg = web.encode(Image.open(io.BytesIO(self.image)).convert("RGB"), "JPEG")
+        self.conn.execute("""INSERT INTO comparison_heatmaps(photo_id,role,method,state,image)
+                             VALUES (%s,'A',%s,'ready',%s)""", (photo, web.CAM_METHOD, jpeg))
+        self.assertEqual(web.cam(ident, photo, "A", anonymous).body, jpeg)
+        self.assertEqual(web.detail(ident, anonymous)["photos"][0]["results"], predictions)
+        other = self.new_case(1)
         with self.assertRaises(HTTPException):
-            web.delete_case(sample, visitor)
-        for _ in range(2):
-            self.assertEqual(web.dismiss_example(sample, visitor, Response()), {"dismissed": True})
-        self.assertFalse(web.history(visitor, offset=0, driver=""))
-        self.assertEqual(web.history(other, offset=0, driver="")[0]["id"], sample)
-        self.assertTrue(web.detail(sample, self.request)["can_manage"])
-        with patch.dict(os.environ, {"DRIVER_LOCAL_PORT": str(host.scope["server"][1])}):
-            self.assertTrue(web.history(host, offset=0, driver="")[0]["can_manage"])
-            self.assertEqual(web.delete_case(sample, host), {"deleted": True})
-        for table in ("comparison_dismissals", "comparison_photos"):
-            query = sql.SQL("SELECT count(*) AS n FROM {} WHERE comparison_id=%s").format(sql.Identifier(table))
-            self.assertEqual(self.conn.execute(query, (sample,)).fetchone()["n"], 0)
+            web.photo_image(other, photo, anonymous)
+
+
+    def test_different_visitors_append_with_shared_replay_and_stale_count_guard(self):
+        from unittest.mock import Mock
+        from driver.image_worker import process_comparison
+
+        visitor = Request({**self.request.scope, "headers": [
+            (b"host", b"demo.example"), (b"cookie", b"driver_photos=" + b"b"*64)]})
+        anonymous = Request({**self.request.scope, "headers": [(b"host", b"demo.example")]})
+        ident = self.new_case(1)
+        self.conn.execute("UPDATE comparison_photos SET results=%s WHERE comparison_id=%s",
+                          (web.Jsonb({r: {"label": 0, "score": 100} for r in ("A", "B")}), ident))
+        files, order = self.uploads(1)
+        batch = uuid4()
+        self.assertEqual(web.append_photos(ident, visitor, files, order, batch, 1, ""), {"id": ident})
+        self.assertEqual(web.append_photos(ident, anonymous, files, order, batch, 1, ""), {"id": ident})
+        self.assertEqual(web.detail(ident, anonymous)["photo_count"], 2)
+        next_files, next_order = self.uploads(1)
+        with self.assertRaises(HTTPException) as stale:
+            web.append_photos(ident, self.request, next_files, next_order, uuid4(), 1, "")
+        self.assertEqual(stale.exception.status_code, 409)
+        self.assertEqual(web.detail(ident, anonymous)["photo_count"], 2)
+        predictors = {role: Mock() for role in ("A", "B")}
+        for predictor in predictors.values():
+            predictor.predict_batch.return_value = [[1.0] + [0.0] * 9]
+        process_comparison(self.conn, web.detail(ident, anonymous), predictors, self.models, lambda: None)
+        # Even after completion an outdated count must not append to a changed bundle.
+        with self.assertRaises(HTTPException) as stale_after_completion:
+            web.append_photos(ident, self.request, next_files, next_order, uuid4(), 1, "")
+        self.assertEqual(stale_after_completion.exception.status_code, 409)
+        fresh_batch = uuid4()
+        self.assertEqual(web.append_photos(ident, anonymous, next_files, next_order, fresh_batch, 2, ""), {"id": ident})
+        self.assertEqual(web.detail(ident, visitor)["photo_count"], 3)
