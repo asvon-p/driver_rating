@@ -13,12 +13,15 @@ def photo(label=None):
 
 class ComparisonTests(unittest.TestCase):
     def test_scores_and_boundaries(self):
-        self.assertEqual([grade(n, RULES) for n in (59.99, 60, 84.99, 85)],
+        ordinary, safe = RULES["ordinary"], RULES["safe"]
+        self.assertEqual([grade(n, RULES) for n in (ordinary-.01, ordinary, safe-.01, safe)],
                          ["위험 운전", "일반 운전", "일반 운전", "안전 운전"])
         self.assertEqual(photo(1)["score"], 0)
-        self.assertEqual(photo(6)["grade"], "위험 운전")
+        self.assertEqual(photo(6)["grade"], grade(100 - RULES["risks"][6], RULES))
         self.assertEqual(decision([.7, .3] + [0] * 8, RULES)["score"], 100)
-        self.assertIsNone(decision([.699, .301] + [0] * 8, RULES)["score"])
+        low = decision([.13, .15] + [.09] * 8, RULES)
+        self.assertEqual((low["label"], low["score"], low["confidence"]), (1, 0, .15))
+        self.assertEqual(summarize([low], RULES)["valid"], 1)
 
     def test_order_and_holds(self):
         asc = summarize([photo(1), photo(), photo(0), photo(0)], RULES)

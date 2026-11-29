@@ -10,12 +10,12 @@ from starlette.responses import Response
 from driver.web import COOKIE, access, app, browser_key, home
 
 
-def visit(host="127.0.0.1", cookie=None):
+def visit(host="127.0.0.1", cookie=None, port=8017):
     headers = [(b"host", host.encode())]
     if cookie:
         headers.append((b"cookie", f"{COOKIE}={cookie}".encode()))
     return Request({"type": "http", "method": "GET", "path": "/", "scheme": "http",
-                    "headers": headers, "query_string": b"", "client": ("127.0.0.1", 19001)})
+                    "server": ("127.0.0.1", port), "headers": headers, "query_string": b"", "client": ("127.0.0.1", 19001)})
 
 
 class DirectEntryTests(unittest.TestCase):
@@ -34,8 +34,10 @@ class DirectEntryTests(unittest.TestCase):
         self.assertIsNone(browser_key(visit(cookie="bad")))
 
     def test_demo_behind_loopback_proxy_has_visitor_access(self):
-        with patch.dict("os.environ", {"DRIVER_PUBLIC_SESSION": "1"}):
-            self.assertEqual(access(visit()), (False, None))
+        with patch.dict("os.environ", {"DRIVER_PUBLIC_SESSION": "1", "DRIVER_LOCAL_PORT": "8017"}):
+            self.assertEqual(access(visit()), (True, None))
+            self.assertEqual(access(visit(port=49152)), (False, None))
+            self.assertEqual(access(visit("external.example", port=49152)), (False, None))
             self.assertIn("Secure", home(visit()).headers["set-cookie"])
         with patch.dict("os.environ", {"DRIVER_PUBLIC_SESSION": "0"}):
             self.assertEqual(access(visit()), (True, None))

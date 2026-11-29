@@ -1,7 +1,7 @@
 {
   "name": "R10KF · 원본 + 균형 증강",
   "adapter": "driver.predictor:ResNetEnsemble",
-  "root": "../.runtime/models/R10KF_balanced",
+  "root": "../.runtime/models/R10KF_balanced_opposite",
   "checkpoints": [
     "R10KF_fold0_best.pt",
     "R10KF_fold1_best.pt",

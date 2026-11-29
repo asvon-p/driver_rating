@@ -8,8 +8,8 @@ from psycopg.types.json import Jsonb
 
 from local_runtime import ROOT
 from .comparison import ROLES, compare, decision
+from .db import record_comparison_event
 from .predictor import checked_predictions, load_model
-from .video import assess_image
 
 log = logging.getLogger(__name__)
 
@@ -27,7 +27,7 @@ def registry():
 
 
 def process_comparison(db, job, predictors, models, pulse):
-    photos = db.execute("SELECT id,metadata,results FROM comparison_photos WHERE comparison_id=%s ORDER BY position",
+    photos = db.execute("SELECT id,results FROM comparison_photos WHERE comparison_id=%s ORDER BY position",
                         (job["id"],)).fetchall()
     for index, photo in enumerate(photos, 1):
         if photo["results"] is not None:
@@ -37,9 +37,6 @@ def process_comparison(db, job, predictors, models, pulse):
             return  # An administrator deleted this case.
         with Image.open(io.BytesIO(raw["pixels"])) as decoded:
             image = decoded.convert("RGB")
-        reason = photo["metadata"].get("exclude")
-        if not reason and assess_image(image, job["rules"]["quality"])[1]:
-            reason = "어둡거나 불분명한 사진"
         results = {}
         for role in ROLES:
             recorded = job["models"][role]
@@ -47,8 +44,6 @@ def process_comparison(db, job, predictors, models, pulse):
                 results[role] = {"score": None, "reason": recorded["error"]}
             elif models[role].get("version") != recorded["version"]:
                 results[role] = {"score": None, "reason": "분석을 시작할 때의 모델 버전을 사용할 수 없습니다."}
-            elif reason:
-                results[role] = {"score": None, "reason": reason}
             else:
                 try:
                     pred = checked_predictions(predictors[role], [image])[0]
@@ -62,8 +57,13 @@ def process_comparison(db, job, predictors, models, pulse):
             db.execute("UPDATE image_comparisons SET processed=%s WHERE id=%s", (index, job["id"]))
         pulse()
     summary = compare(photos, job["rules"])
-    db.execute("UPDATE image_comparisons SET state='completed',summary=%s WHERE id=%s",
-               (Jsonb(summary), job["id"]))
+    with db.transaction():
+        completed = db.execute("""UPDATE image_comparisons SET state='completed',summary=%s
+                                  WHERE id=%s AND state<>'completed' RETURNING photo_count""",
+                               (Jsonb(summary), job["id"])).fetchone()
+        if completed:
+            record_comparison_event(db, job["id"], "completed", photo_count=completed["photo_count"],
+                                    rules=job["rules"])
 
 
 def process_cam(db, task, predictors, models):
@@ -111,5 +111,9 @@ def next_task(db, predictors, models, pulse):
         process_comparison(db, job, predictors, models, pulse)
     except Exception:
         log.exception("Comparison %s failed", job["id"])
-        db.execute("UPDATE image_comparisons SET state='failed',error='사진 묶음 처리 실패' WHERE id=%s", (job["id"],))
+        with db.transaction():
+            failed = db.execute("""UPDATE image_comparisons SET state='failed',error='사진 묶음 처리 실패'
+                                   WHERE id=%s RETURNING photo_count""", (job["id"],)).fetchone()
+            if failed:
+                record_comparison_event(db, job["id"], "failed", photo_count=failed["photo_count"])
     return True

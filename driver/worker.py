@@ -53,7 +53,7 @@ def run_worker():
                 pulse()
                 last_beat = now
             if now - last_clean > 60:
-                db.execute("DELETE FROM image_comparisons WHERE NOT pinned AND expires<=now()")
+                db.execute("DELETE FROM image_comparisons WHERE NOT pinned AND driver_name='' AND expires<=now()")
                 db.execute("DELETE FROM analyses WHERE expires<=now()")
                 last_clean = now
             if not next_task(db, predictors, models, pulse):

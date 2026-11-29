@@ -13,6 +13,7 @@ from torchvision import transforms
 from torchvision.models import resnet50
 
 from local_runtime import ROOT
+from .model_views import input_image
 
 
 class SpatialAttention(nn.Module):
@@ -43,11 +44,8 @@ class ResNetEnsemble:
         self.temperature = float(manifest.get("temperature", 1))
         if not np.isfinite(self.temperature) or self.temperature <= 0:
             raise ValueError("Invalid temperature")
-        norm = [transforms.ToTensor(), transforms.Normalize(manifest["mean"], manifest["std"])]
-        self.views = [transforms.Compose([transforms.Resize((self.size, self.size)), *norm])]
-        if self.zoom != self.size:
-            self.views.append(transforms.Compose([transforms.Resize((self.zoom, self.zoom)),
-                                                  transforms.CenterCrop(self.size), *norm]))
+        self.normalize = transforms.Compose([transforms.ToTensor(), transforms.Normalize(manifest["mean"], manifest["std"])])
+        self.scales = (self.size, self.zoom) if self.zoom != self.size else (self.size,)
         self.models = []
         for path in paths:
             model = resnet50(weights=None)
@@ -62,13 +60,14 @@ class ResNetEnsemble:
             self.models.append(model.eval().requires_grad_(False).to(self.device))
 
     def inputs(self, images):
-        return torch.stack([view(image) for image in images for view in self.views]).to(self.device)
+        views = [self.normalize(input_image(image, self.size, scale)) for image in images for scale in self.scales]
+        return torch.stack(views).to(self.device)
 
     def fold_probabilities(self, model, inputs):
         with torch.autocast(self.device.type, enabled=self.r10 and self.device.type == "cuda"):
             logits = model(inputs)
         logits = logits.float() if self.r10 else logits.double()
-        return (logits.reshape(-1, len(self.views), 10).mean(1) / self.temperature).softmax(dim=1)
+        return (logits.reshape(-1, len(self.scales), 10).mean(1) / self.temperature).softmax(dim=1)
 
     @torch.inference_mode()
     def predict_batch(self, images):
@@ -102,7 +101,7 @@ class ResNetEnsemble:
                 other[target] = 0
                 derivative = -probs[target] * other
                 derivative[target] = probs[target] * other.sum()
-                derivative /= self.temperature * len(self.models) * len(self.views)
+                derivative /= self.temperature * len(self.models) * len(self.scales)
                 # A half-precision backward pass rounds small but meaningful gradients to zero.
                 feature = captured[0].float().requires_grad_(True)
                 head = model.fc(model.avgpool(feature).flatten(1))
@@ -168,4 +167,6 @@ def load_model(config=None):
         "provisional": bool(manifest.get("provisional", False)),
         "device": str(getattr(predictor, "device", "custom")),
     }
+    if isinstance(predictor, ResNetEnsemble):
+        info["input_spec"] = {"size": predictor.size, "zoom": predictor.zoom}
     return predictor, info

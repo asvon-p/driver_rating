@@ -17,14 +17,11 @@ CLASSES = (
     "동승자와 대화",
 )
 POLICY = {
-    "risks": [0, 100, 70, 100, 70, 40, 50, 90, 80, 30],
+    "risks": [0, 100, 70, 100, 70, 40, 50, 90, 70, 30],
     "sample_ms": 500,
     "min_confidence": 0.70,
     "min_valid_ms": 10000,
     "min_coverage_percent": 70,
-    "min_brightness": 16,
-    "min_contrast": 9,
-    "min_sharpness": 8,
 }
 POLICY_ID = (
     "time-v1-" + hashlib.sha256(json.dumps(POLICY, sort_keys=True).encode()).hexdigest()[:10]

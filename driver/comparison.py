@@ -6,9 +6,8 @@ from .scoring import CLASSES, POLICY
 
 ROLES = ("A", "B")
 RULES = {
-    "version": "image-ema-v1", "alpha": 0.30, "safe": 85, "ordinary": 60,
-    "classes": list(CLASSES), "risks": list(POLICY["risks"]), "confidence": POLICY["min_confidence"],
-    "quality": {k: POLICY[k] for k in ("min_brightness", "min_contrast", "min_sharpness")},
+    "version": "image-ema-v3", "alpha": 0.30, "safe": 80, "ordinary": 50,
+    "classes": list(CLASSES), "risks": list(POLICY["risks"]),
 }
 
 
@@ -18,14 +17,17 @@ def grade(value, rules):
     return "일반 운전" if value >= rules["ordinary"] else "위험 운전"
 
 
+def score_label(label, rules):
+    risk = rules["risks"][label]
+    score = 100 - risk
+    return {"risk": risk, "score": score, "grade": grade(score, rules)}
+
+
 def decision(probabilities, rules):
     values = [float(x) for x in probabilities]
     label = max(range(len(values)), key=values.__getitem__)
-    risk = rules["risks"][label]
-    output = {"label": label, "confidence": values[label], "probabilities": values, "risk": risk, "score": None}
-    if values[label] < rules["confidence"]:
-        return dict(output, reason="신뢰도 기준 미달")
-    return dict(output, score=100 - risk, grade=grade(100 - risk, rules))
+    return {"label": label, "confidence": values[label], "probabilities": values,
+            **score_label(label, rules)}
 
 
 def summarize(results, rules):
@@ -43,8 +45,11 @@ def summarize(results, rules):
         denominator = decay * denominator + alpha
         trace.append(float(numerator / denominator))
     weights = [None] * len(results)
-    for elapsed, pos in enumerate(reversed(valid)):
-        weights[pos] = float(alpha * decay ** elapsed / denominator)
+    if valid:
+        weight = float(alpha / denominator)
+        for pos in reversed(valid):
+            weights[pos] = weight
+            weight *= float(decay)
     final = numerator / denominator if valid else None
     return {
         "valid": len(valid), "total": len(results), "trace": trace, "weights": weights,

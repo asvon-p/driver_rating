@@ -75,7 +75,17 @@ def main():
     child = None
     funnel = None
     demo_error = None
+    listeners = []
     try:
+        if args.demo:
+            # Bind both before starting Uvicorn. Only the second socket is forwarded by Funnel.
+            for port in (args.port, 0):
+                listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                listeners.append(listener)
+                listener.bind(("127.0.0.1", port))
+            os.environ["DRIVER_LOCAL_PORT"] = str(listeners[0].getsockname()[1])
+            relay_port = listeners[1].getsockname()[1]
+
         from driver.db import connect, initialize
 
         initialize()
@@ -117,7 +127,7 @@ def main():
                     if funnel is None:
                         try:
                             funnel = subprocess.Popen(
-                                [tailscale, "funnel", "--https=10000", f"http://127.0.0.1:{args.port}"],
+                                [tailscale, "funnel", "--https=10000", f"http://127.0.0.1:{relay_port}"],
                                 stdin=subprocess.DEVNULL,
                             )
                         except OSError as exc:
@@ -141,7 +151,7 @@ def main():
         monitor = threading.Thread(target=supervise, daemon=True)
         monitor.start()
         try:
-            server.run()
+            server.run(sockets=listeners or None)
         finally:
             closing.set()
             monitor.join()
@@ -162,6 +172,8 @@ def main():
             except subprocess.TimeoutExpired:
                 child.terminate()
                 child.wait(timeout=15)
+        for listener in listeners:
+            listener.close()
         if own_pg:
             pg_ctl("stop", "-w", "-m", "fast")
         (STATE / "server-url.txt").unlink(missing_ok=True)

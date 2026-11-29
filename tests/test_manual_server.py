@@ -35,17 +35,26 @@ class ManualServerTests(unittest.TestCase):
             server = stack.enter_context(patch("uvicorn.Server")).return_value
             server.started = server.should_exit = False
 
+            relay_port = None
+
             def spawn(command, **kwargs):
                 if "--worker" in command:
                     return worker
                 self.assertTrue(server.started)
-                self.assertEqual(command, ["tailscale", "funnel", "--https=10000", "http://127.0.0.1:0"])
+                self.assertEqual(command, ["tailscale", "funnel", "--https=10000", f"http://127.0.0.1:{relay_port}"])
                 launched.set()
                 return funnel
 
             stack.enter_context(patch.object(run.subprocess, "Popen", side_effect=spawn))
 
-            def serve():
+            def serve(sockets=None):
+                nonlocal relay_port
+                if demo:
+                    self.assertEqual(len(sockets), 2)
+                    relay_port = sockets[1].getsockname()[1]
+                    self.assertNotEqual(str(relay_port), run.os.environ["DRIVER_LOCAL_PORT"])
+                else:
+                    self.assertIsNone(sockets)
                 server.started = True
                 if demo:
                     self.assertTrue(launched.wait(timeout=5))

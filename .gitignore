@@ -10,3 +10,5 @@ checkpoints/
 *.safetensors
 *.onnx
 .env
+test_sets/
+outputs/
